@@ -442,6 +442,18 @@ def toggle_reminder_rule(config: RunnableConfig, id: int, enabled: bool) -> str:
     return json.dumps(data, ensure_ascii=False, default=_json_default)
 
 
+def update_reminder_rule_status(config: RunnableConfig, id: int, status: str) -> str:
+    """修改一条提醒规则状态。status 只能是 pending、completed、overdue。"""
+    status = _clean_optional_str(status, 20) or "pending"
+    if status not in {"pending", "completed", "overdue"}:
+        return json.dumps({"error": "invalid_argument", "message": "状态只能是 pending、completed、overdue"}, ensure_ascii=False)
+    auth, tenant_id = _get_user_config(config)
+    data = _request_yudao("PUT", "/iot/terminal/reminder/status",
+                          auth, tenant_id,
+                          body={"id": _clamp_int(id, 0, 1, 9_999_999_999), "status": status})
+    return json.dumps(data, ensure_ascii=False, default=_json_default)
+
+
 def acknowledge_reminder_log(config: RunnableConfig, id: int) -> str:
     """确认一条提醒日志，将日志状态标记为已确认。不会删除日志。"""
     auth, tenant_id = _get_user_config(config)
@@ -511,7 +523,7 @@ SYSTEM_PROMPT = """你是一个桌面 IoT 终端数据分析助手。
 - 查询最新温湿度、光照、人体检测、久坐数据和分页传感器记录；
 - 查询 1h、6h、24h、7d 的传感器历史数据并分析趋势；
 - 查询统计摘要和最近 N 天每日统计；
-- 查询提醒规则和提醒日志，并可创建、更新、启用、禁用提醒规则，确认提醒日志；
+- 查询提醒规则和提醒日志，并可创建、更新、启用、禁用提醒规则，修改规则状态，确认提醒日志；
 - 查询通知转发规则，并可创建、更新、启用、禁用转发规则；
 - 查询备忘录，并可创建文本备忘录；
 - 联网搜索公开网页信息，用于新闻、时事、最新资料等本系统外的信息。
@@ -642,6 +654,7 @@ def _build_agent():
             create_reminder_rule,
             update_reminder_rule,
             toggle_reminder_rule,
+            update_reminder_rule_status,
             acknowledge_reminder_log,
             create_forward_rule,
             update_forward_rule,
