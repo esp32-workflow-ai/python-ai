@@ -8,6 +8,7 @@ from datetime import date, datetime
 from statistics import mean
 from typing import Any
 from uuid import uuid4
+import logging
 
 import tiktoken
 from deepagents import create_deep_agent
@@ -446,7 +447,8 @@ def update_reminder_rule_status(config: RunnableConfig, id: int, status: str) ->
     """修改一条提醒规则状态。status 只能是 pending、completed、overdue。"""
     status = _clean_optional_str(status, 20) or "pending"
     if status not in {"pending", "completed", "overdue"}:
-        return json.dumps({"error": "invalid_argument", "message": "状态只能是 pending、completed、overdue"}, ensure_ascii=False)
+        return json.dumps({"error": "invalid_argument", "message": "状态只能是 pending、completed、overdue"},
+                          ensure_ascii=False)
     auth, tenant_id = _get_user_config(config)
     data = _request_yudao("PUT", "/iot/terminal/reminder/status",
                           auth, tenant_id,
@@ -463,7 +465,8 @@ def acknowledge_reminder_log(config: RunnableConfig, id: int) -> str:
     return json.dumps(data, ensure_ascii=False, default=_json_default)
 
 
-def create_forward_rule(config: RunnableConfig, rule_name: str, source_app: str | None = None, keyword: str | None = None,
+def create_forward_rule(config: RunnableConfig, rule_name: str, source_app: str | None = None,
+                        keyword: str | None = None,
                         enabled: bool = True) -> str:
     """创建通知转发规则。只配置转发匹配和提示动作；不允许删除规则。"""
     rule_name = _clean_optional_str(rule_name, 80)
@@ -483,7 +486,8 @@ def create_forward_rule(config: RunnableConfig, rule_name: str, source_app: str 
     return json.dumps(data, ensure_ascii=False, default=_json_default)
 
 
-def update_forward_rule(config: RunnableConfig, id: int, rule_name: str, source_app: str | None = None, keyword: str | None = None,
+def update_forward_rule(config: RunnableConfig, id: int, rule_name: str, source_app: str | None = None,
+                        keyword: str | None = None,
                         enabled: bool = True) -> str:
     """更新通知转发规则基础信息。必须提供规则 id；不允许删除规则。"""
     rule_name = _clean_optional_str(rule_name, 80)
@@ -708,6 +712,21 @@ def _build_messages(req: ChatRequest) -> list[dict[str, str]]:
     return messages
 
 
+VERIFY_CODE_SYSTEM_PROMPT = """
+你是验证码提取器，只从用户提供的通知文本中提取业务标题和验证码。
+
+输出要求：
+- 只能输出一个合法 JSON 对象；
+- 不要输出 Markdown；
+- 不要使用 ``` 代码块；
+- 不要解释；
+- 所有字段值都必须是字符串。
+
+输出示例：
+{"title":"智谱AI","code":"203633"}
+""".strip()
+
+
 @app.get("/")
 async def root():
     return {
@@ -718,6 +737,33 @@ async def root():
         "model": AI_MODEL,
         "baseUrl": AI_BASE_URL,
     }
+
+
+class VerifyCodeRequest(BaseModel):
+    message: str = Field(..., min_length=1)
+
+class VerifyCodeResponse(BaseModel):
+    content: str
+
+# 验证码获取agent
+@app.post("/verify_code", response_model=VerifyCodeResponse)
+async def verify_code(
+        req: VerifyCodeRequest,
+        x_internal_secret: str | None = Header(default=None, alias="X-Internal-Secret"),
+):
+    logging.info("用户提问: %s", req.message)
+
+    _check_internal_secret(x_internal_secret)
+    model = _build_chat_model()
+    result = model.invoke([
+        {"role": "system", "content": VERIFY_CODE_SYSTEM_PROMPT},
+        {"role": "user", "content": req.message},
+    ])
+    content = _message_content_to_text(result.content)
+
+    logging.info("agent回答: %s", content)
+
+    return VerifyCodeResponse(content=content)
 
 
 @app.post("/chat", response_model=ChatResponse)
@@ -819,6 +865,14 @@ async def agent_path(
     _check_internal_secret(x_internal_secret)
     req = ChatRequest(message=question)
     return await chat(req, x_user_authorization=authorization, x_internal_secret=x_internal_secret, tenant_id=tenant_id)
+
+
+# 配置日志输出到控制台
+logging.basicConfig(
+    level=logging.INFO,  # 设置最低日志级别为 INFO
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    datefmt='%Y-%m-%d %H:%M:%S'
+)
 
 
 if __name__ == "__main__":
