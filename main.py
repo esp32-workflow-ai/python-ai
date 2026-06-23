@@ -158,6 +158,15 @@ def _clean_optional_str(value: str | None, max_length: int = 200) -> str | None:
     return value[:max_length]
 
 
+def get_current_time() -> str:
+    """获取当前系统时间。"""
+    return json.dumps({
+        "current_time": datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+        "timestamp": int(datetime.now().timestamp()),
+        "date": date.today().isoformat()
+    }, ensure_ascii=False)
+
+
 def search_web(query: str, max_results: int = 5) -> str:
     """联网搜索公开网页信息。适用于新闻、时事、最新政策、实时资料或非本系统数据查询。"""
     query = _clean_optional_str(query, 300)
@@ -668,6 +677,40 @@ def _build_agent():
     )
 
 
+def _build_workflow_agent():
+    """构建用于工作流/简单聊天的 agent，包含所有业务工具"""
+    return create_deep_agent(
+        model=_build_chat_model(),
+        tools=[
+            # 基础工具
+            get_current_time,
+            search_web,
+            # IoT 业务工具
+            get_my_profile,
+            get_my_device,
+            get_latest_sensor_data,
+            get_sensor_history,
+            get_sensor_page,
+            get_stat_summary,
+            get_daily_stats,
+            get_reminder_rules,
+            get_reminder_logs,
+            get_forward_rules,
+            get_memo_page,
+            create_text_memo,
+            create_reminder_rule,
+            update_reminder_rule,
+            toggle_reminder_rule,
+            update_reminder_rule_status,
+            acknowledge_reminder_log,
+            create_forward_rule,
+            update_forward_rule,
+            toggle_forward_rule,
+        ],
+        system_prompt=WORKFLOW_SYSTEM_PROMPT,
+    )
+
+
 def _message_content_to_text(content: Any) -> str:
     if isinstance(content, str):
         return content
@@ -712,18 +755,56 @@ def _build_messages(req: ChatRequest) -> list[dict[str, str]]:
     return messages
 
 
-VERIFY_CODE_SYSTEM_PROMPT = """
-你是验证码提取器，只从用户提供的通知文本中提取业务标题和验证码。
-
+SIMPLE_CHAT_SYSTEM_PROMPT = """
 输出要求：
 - 只能输出一个合法 JSON 对象；
 - 不要输出 Markdown；
 - 不要使用 ``` 代码块；
 - 不要解释；
 - 所有字段值都必须是字符串。
+""".strip()
 
-输出示例：
-{"title":"智谱AI","code":"203633"}
+
+WORKFLOW_SYSTEM_PROMPT = """
+你是一个 IoT 工作流助手。
+
+你可以使用工具获取数据，但最终输出必须是严格合法的 JSON 对象：
+- 不要输出 Markdown
+- 不要使用 ``` 代码块
+- 不要添加任何解释文字
+- 只输出 JSON 对象本身
+
+你拥有的工具：
+- get_current_time: 获取当前时间
+- search_web: 联网搜索
+- get_my_profile: 查询个人资料
+- get_my_device: 查询设备信息
+- get_latest_sensor_data: 查询最新传感器数据
+- get_sensor_history: 查询传感器历史数据(1h/6h/24h/7d)
+- get_sensor_page: 分页查询传感器记录
+- get_stat_summary: 查询统计摘要
+- get_daily_stats: 查询每日统计
+- get_reminder_rules: 查询提醒规则
+- get_reminder_logs: 查询提醒日志
+- get_forward_rules: 查询转发规则
+- get_memo_page: 查询备忘录
+- create_text_memo: 创建文本备忘录
+- create_reminder_rule: 创建提醒规则
+- update_reminder_rule: 更新提醒规则
+- toggle_reminder_rule: 启用/禁用提醒规则
+- update_reminder_rule_status: 修改提醒规则状态
+- acknowledge_reminder_log: 确认提醒日志
+- create_forward_rule: 创建转发规则
+- update_forward_rule: 更新转发规则
+- toggle_forward_rule: 启用/禁用转发规则
+
+工作流程：
+1. 首先检查用户消息中是否包含 JSON 格式要求
+2. 如果需要数据，使用相应工具获取
+3. 根据用户指定的格式，将工具结果组织成 JSON
+4. 输出最终的 JSON 对象
+
+注意：如果用户提供了认证信息，工具可以访问业务数据；否则只能使用基础工具（时间、联网搜索）。
 """.strip()
 
 
@@ -739,31 +820,51 @@ async def root():
     }
 
 
-class VerifyCodeRequest(BaseModel):
+class SimpleChatRequest(BaseModel):
     message: str = Field(..., min_length=1)
+    conversationId: str | None = None
 
-class VerifyCodeResponse(BaseModel):
+class SimpleChatResponse(BaseModel):
     content: str
 
-# 验证码获取agent
-@app.post("/verify_code", response_model=VerifyCodeResponse)
-async def verify_code(
-        req: VerifyCodeRequest,
+# 工作流专用简单ai模块
+@app.post("/simple_chat", response_model=SimpleChatResponse)
+async def simple_chat(
+        req: SimpleChatRequest,
+        x_user_authorization: str | None = Header(default=None, alias="X-User-Authorization"),
         x_internal_secret: str | None = Header(default=None, alias="X-Internal-Secret"),
+        tenant_id: str | None = Header(default=None, alias="tenant-id"),
 ):
     logging.info("用户提问: %s", req.message)
 
     _check_internal_secret(x_internal_secret)
-    model = _build_chat_model()
-    result = model.invoke([
-        {"role": "system", "content": VERIFY_CODE_SYSTEM_PROMPT},
+
+    # 构建消息，包含当前时间
+    messages = [
+        {
+            "role": "system",
+            "content": f"当前系统时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}。\n{WORKFLOW_SYSTEM_PROMPT}"
+        },
         {"role": "user", "content": req.message},
-    ])
-    content = _message_content_to_text(result.content)
+    ]
+
+    # 使用 workflow agent 处理
+    agent = _build_workflow_agent()
+    result = agent.invoke(
+        {"messages": messages},
+        config={
+            "configurable": {
+                "thread_id": req.conversationId or str(uuid4()),
+                "auth": x_user_authorization,
+                "tenant_id": tenant_id,
+            }
+        },
+    )
+    content = _message_content_to_text(result["messages"][-1].content)
 
     logging.info("agent回答: %s", content)
 
-    return VerifyCodeResponse(content=content)
+    return SimpleChatResponse(content=content)
 
 
 @app.post("/chat", response_model=ChatResponse)
